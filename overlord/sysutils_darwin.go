@@ -143,6 +143,8 @@ func Install() error {
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>StandardOutPath</key>
 	<string>%s/Library/Logs/ghost.log</string>
 	<key>StandardErrorPath</key>
