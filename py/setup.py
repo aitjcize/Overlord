@@ -39,7 +39,7 @@ setup(
     entry_points={
         "console_scripts": [
             "ovl=ovl:main",
-            "ghost=ghost:main",
+            "pyghost=ghost:main",
             "update_ui_status=update_ui_status:main",
             "relay_overlord_discovery_packet="
             "relay_overlord_discovery_packet:main",
