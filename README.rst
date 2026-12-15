@@ -62,6 +62,22 @@ You can manage users and groups through the web interface by navigating to:
 
 Only administrators can create, modify, and delete users and groups.
 
+JWT signing key rotation
+------------------------
+Start the updated ``overlordd`` with your existing database and usual flags.
+On the first startup after this upgrade, the server automatically replaces
+the legacy JWT signing key. All dashboard, CLI, and mobile sessions must
+sign in again. Users, passwords, and groups are preserved. Later restarts
+reuse the new key, and new databases start with a current key.
+
+To deliberately invalidate all sessions later, stop all servers using
+the database and run the following command once with your database path.
+Then restart the servers normally.
+
+.. code-block:: bash
+
+   overlordd -rotate-jwt-secret -db-path overlord.db
+
 Allowlist Format
 ---------------
 Overlord supports access control through allowlists that specify which users can access which clients. The allowlist format has been enhanced to support both users and groups with the following prefixes:

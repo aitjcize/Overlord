@@ -34,6 +34,8 @@ var (
 		"overlord.db", "the path to the SQLite database file for user, group, and authentication data")
 	initializeDB = flag.Bool("init",
 		false, "Initialize the database with a custom admin user and password and generate a JWT secret")
+	rotateJWTSecret = flag.Bool("rotate-jwt-secret",
+		false, "Replace the JWT signing key in an existing database and exit. Stop all servers first.")
 	adminUser = flag.String("admin-user",
 		"", "Admin username for database initialization (only used with -init)")
 	adminPass = flag.String("admin-pass",
@@ -111,6 +113,14 @@ func checkDatabaseInitialized(dbPath string) bool {
 	return true
 }
 
+func rotateSigningKey(path string) error {
+	db := overlord.NewDatabaseManager(path)
+	if err := db.Connect(); err != nil {
+		return err
+	}
+	return db.RegenerateJWTSecret()
+}
+
 func main() {
 	flag.Parse()
 
@@ -122,6 +132,10 @@ func main() {
 	// Validate required flags
 	if *dbPath == "" {
 		fmt.Fprintf(os.Stderr, "Error: -db-path is required\n")
+		usage()
+	}
+	if *initializeDB && *rotateJWTSecret {
+		fmt.Fprintln(os.Stderr, "Error: -init and -rotate-jwt-secret cannot be used together")
 		usage()
 	}
 
@@ -142,6 +156,14 @@ func main() {
 	if !checkDatabaseInitialized(*dbPath) {
 		fmt.Fprintf(os.Stderr, "Error: Database not initialized. Run with -init to initialize\n")
 		os.Exit(1)
+	}
+
+	if *rotateJWTSecret {
+		if err := rotateSigningKey(*dbPath); err != nil {
+			fmt.Fprintf(os.Stderr, "Error rotating JWT signing key: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	overlord.StartOverlord(*bindAddr, *port, *lanDiscInterface, !*noLanDisc,

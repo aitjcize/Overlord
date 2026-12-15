@@ -24,7 +24,7 @@ import (
 type DatabaseManager struct {
 	db        *gorm.DB
 	dbPath    string
-	jwtSecret string
+	jwtSecret JWTSecret
 }
 
 // User model for authentication
@@ -50,9 +50,13 @@ type Group struct {
 type JWTSecret struct {
 	ID        uint      `gorm:"primaryKey"`
 	Secret    string    `gorm:"size:4096;not null"`
+	Version   uint      `gorm:"not null;default:0"`
 	CreatedAt time.Time `gorm:"autoCreateTime"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime"`
 }
+
+// AutoMigrate assigns version zero to keys from before the signing key fix.
+const jwtKeyVersion = 1
 
 // AdminGroupName is the name of the admin group
 const AdminGroupName = "admin"
@@ -66,6 +70,7 @@ func NewDatabaseManager(dbPath string) *DatabaseManager {
 
 // Connect connects to the database
 func (dm *DatabaseManager) Connect() error {
+	dm.jwtSecret = JWTSecret{}
 	gormConfig := &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	}
@@ -81,6 +86,18 @@ func (dm *DatabaseManager) Connect() error {
 	if err != nil {
 		return fmt.Errorf("failed to migrate database: %v", err)
 	}
+
+	// Initialize and key rotation must be able to open a database before it
+	// has a key. NewJWTAuth requires a usable key before serving requests.
+	var key JWTSecret
+	err = dm.db.First(&key).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to load JWT signing key: %w", err)
+	}
+	dm.jwtSecret = key
 	return nil
 }
 
@@ -91,6 +108,35 @@ func GenerateRandomSecret(length int) (string, error) {
 		return "", err
 	}
 	return base64.URLEncoding.EncodeToString(bytes)[:length], nil
+}
+
+// upgradeJWTSecret rotates a legacy key once, even if multiple servers have
+// already read the same version. Persist the key and version in one write.
+func (dm *DatabaseManager) upgradeJWTSecret() error {
+	key := dm.jwtSecret
+	if key.Version >= jwtKeyVersion {
+		return nil
+	}
+
+	secret, err := GenerateRandomSecret(64)
+	if err != nil {
+		return fmt.Errorf("failed to generate JWT signing key: %w", err)
+	}
+	result := dm.db.Model(&key).Where("version = ?", key.Version).
+		Updates(JWTSecret{Secret: secret, Version: jwtKeyVersion})
+	if result.Error != nil {
+		return fmt.Errorf("failed to rotate legacy JWT signing key: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		// Another server upgraded first. Use its key, never our unused candidate.
+		if err := dm.db.Where("version >= ?", jwtKeyVersion).First(&key, key.ID).Error; err != nil {
+			return fmt.Errorf("failed to reload upgraded JWT signing key: %w", err)
+		}
+	} else {
+		log.Println("Rotated legacy JWT signing key")
+	}
+	dm.jwtSecret = key
+	return nil
 }
 
 // RegenerateJWTSecret generates a new JWT secret and updates it in the database
@@ -105,13 +151,15 @@ func (dm *DatabaseManager) RegenerateJWTSecret() error {
 	if result.Error != nil {
 		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
 			// Create new record if none exists
-			result = dm.db.Create(&JWTSecret{Secret: secret})
+			jwtSecret = JWTSecret{Secret: secret, Version: jwtKeyVersion}
+			result = dm.db.Create(&jwtSecret)
 		} else {
 			return result.Error
 		}
 	} else {
 		// Update existing record
 		jwtSecret.Secret = secret
+		jwtSecret.Version = jwtKeyVersion
 		result = dm.db.Save(&jwtSecret)
 	}
 
@@ -119,7 +167,7 @@ func (dm *DatabaseManager) RegenerateJWTSecret() error {
 		return result.Error
 	}
 
-	dm.jwtSecret = secret
+	dm.jwtSecret = jwtSecret
 	log.Println("JWT secret regenerated successfully")
 	return nil
 }
@@ -148,9 +196,9 @@ func (dm *DatabaseManager) ensureAdminGroup() error {
 	return nil
 }
 
-// GetJWTSecret returns the JWT secret from the database
+// GetJWTSecret returns the secret cached at connection time or last regeneration.
 func (dm *DatabaseManager) GetJWTSecret() string {
-	return dm.jwtSecret
+	return dm.jwtSecret.Secret
 }
 
 // CreateUser creates a new user in the database

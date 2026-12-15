@@ -6,6 +6,7 @@ package overlord
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,11 +81,34 @@ func NewJWTAuth(config *JWTConfig) (*JWTAuth, error) {
 
 	// Initialize database
 	if err := dbManager.Connect(); err != nil {
-		return nil, fmt.Errorf("failed to initialize database: %v", err)
+		return nil, fmt.Errorf("failed to initialize database: %w", err)
+	}
+	if err := auth.prepareSigningKey(); err != nil {
+		if db, dbErr := dbManager.db.DB(); dbErr == nil {
+			_ = db.Close()
+		}
+		return nil, err
 	}
 
 	log.Printf("JWTAuth: initialized with database path: %s", config.DBPath)
 	return auth, nil
+}
+
+func (auth *JWTAuth) prepareSigningKey() error {
+	// A missing or corrupt key must still fail startup, even on an old database.
+	if _, err := auth.signingKey(); err != nil {
+		return err
+	}
+	return auth.dbManager.upgradeJWTSecret()
+}
+
+// HS256 requires a key of at least 256 bits (RFC 7518, section 3.2).
+func (auth *JWTAuth) signingKey() ([]byte, error) {
+	secret := auth.dbManager.GetJWTSecret()
+	if len(strings.TrimSpace(secret)) < sha256.Size || strings.ContainsRune(secret, '\x00') {
+		return nil, errors.New("missing or invalid JWT signing key")
+	}
+	return []byte(secret), nil
 }
 
 // Authenticate authenticates a user with the provided username and password
@@ -136,8 +160,13 @@ func (auth *JWTAuth) Login(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
+	key, err := auth.signingKey()
+	if err != nil {
+		ResponseError(w, "Error generating token", http.StatusInternalServerError)
+		return
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString([]byte(auth.dbManager.GetJWTSecret()))
+	tokenString, err := token.SignedString(key)
 	if err != nil {
 		log.Printf("JWTAuth: error generating token: %v", err)
 		ResponseError(w, "Error generating token", http.StatusInternalServerError)
@@ -158,11 +187,11 @@ func (auth *JWTAuth) Login(w http.ResponseWriter, r *http.Request) {
 func (auth *JWTAuth) VerifyToken(tokenString string) (*JWTClaims, error) {
 	claims := &JWTClaims{}
 	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+		if token.Method != jwt.SigningMethodHS256 {
 			log.Printf("JWTAuth: unexpected signing method: %v", token.Header["alg"])
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
-		return []byte(auth.dbManager.GetJWTSecret()), nil
+		return auth.signingKey()
 	})
 
 	if err != nil {
